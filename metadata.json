@@ -1,0 +1,6 @@
+{
+  "name": "Sonic Flow",
+  "description": "General-purpose visual IF/ELSE Android automation app with hybrid Accessibility and ML Kit OCR detection, high-speed click engine, and floating controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

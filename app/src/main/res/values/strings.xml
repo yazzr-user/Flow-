@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Sonic Flow</string>
+    <string name="accessibility_service_description">Sonic Flow uses Accessibility Services to inspect visible UI elements, detect text and buttons, and execute user-configured tap, swipe, scroll, and navigation gestures.</string>
+    <string name="accessibility_service_label">Sonic Flow Automation</string>
+</resources>

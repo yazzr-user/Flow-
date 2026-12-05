@@ -32,7 +32,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 interface ScreenSnapshotSource {
-    suspend fun captureHybridSnapshot(forceOcrRefresh: Boolean = false): ScreenSnapshot
+    suspend fun captureHybridSnapshot(
+        forceOcrRefresh: Boolean = false,
+        targetPackageHint: String = ""
+    ): ScreenSnapshot
     fun startContinuousOcrMonitoring()
     fun stopContinuousOcrMonitoring()
 }
@@ -209,12 +212,25 @@ class ScreenMonitoringEngine(
         }
     }
 
+    fun onDisplayConfigurationChanged() {
+        val proj = mediaProjection ?: return
+        val handler = captureHandler ?: return
+        val (w, h, density) = computeScaledMetrics()
+        runCatching { virtualDisplay?.release() }
+        runCatching { imageReader?.close() }
+        setupVirtualDisplay(proj, w, h, density, handler)
+        telemetryStore.log("INFO", "ScreenMonitor", "Resized VirtualDisplay after rotation/config change (${w}x${h})")
+    }
+
     /**
-     * Hybrid screen capture: reads Accessibility UI tree first (zero overhead).
+     * Hybrid screen capture: reads external Accessibility UI tree first (zero overhead).
      * Combines latest ML Kit OCR items when projection is active or Accessibility yields little text.
      */
-    override suspend fun captureHybridSnapshot(forceOcrRefresh: Boolean): ScreenSnapshot {
-        val accSnapshot = accessibilityGateway.captureUiSnapshot()
+    override suspend fun captureHybridSnapshot(
+        forceOcrRefresh: Boolean,
+        targetPackageHint: String
+    ): ScreenSnapshot {
+        val accSnapshot = accessibilityGateway.captureUiSnapshot(targetPackageHint)
         if (forceOcrRefresh && _hasProjection.value) {
             ocrEngine.processLatestPendingFrame(lastCaptureLatencyMs)
         }

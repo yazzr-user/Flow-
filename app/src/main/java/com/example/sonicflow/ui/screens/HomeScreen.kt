@@ -17,9 +17,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Pause
@@ -79,7 +81,9 @@ fun HomeScreen(
     onSelectTargetApp: (String, String) -> Unit,
     onToggleFloatingPanel: (Boolean) -> Unit,
     onToggleTestMode: (Boolean) -> Unit,
+    onLaunchTargetApp: () -> Unit,
     onNavigateToPermissions: () -> Unit,
+    onNavigateToDiagnostics: () -> Unit,
     onNavigateToDebug: () -> Unit,
     onNavigateToFlowBuilder: () -> Unit
 ) {
@@ -294,6 +298,40 @@ fun HomeScreen(
                     }
                 }
             }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onLaunchTargetApp,
+                    enabled = preferences.selectedTargetPackage.isNotBlank(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("launch_target_app_button"),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (preferences.selectedTargetPackage.isNotBlank()) "Launch ${preferences.selectedTargetAppName}"
+                        else "Pick Target App Above",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onNavigateToDiagnostics,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("open_diagnostics_button"),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.Filled.HealthAndSafety, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Cross-App Diagnostics", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
 
         // Start / Pause / Resume / Stop Controls + Emergency Stop
@@ -472,6 +510,43 @@ fun HomeScreen(
                             modifier = Modifier.testTag("test_mode_toggle")
                         )
                     }
+                }
+            }
+        }
+
+        // Live Cross-App Dispatcher & Execution Status Strip
+        item {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onNavigateToDiagnostics),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                shape = MaterialTheme.shapes.medium
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("CROSS-APP ACTION DISPATCHER", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
+                        StatusBadge(
+                            text = when (telemetry.lastActionSuccess) {
+                                true -> "Success • ${telemetry.lastActionLatencyMs}ms"
+                                false -> "Failed • ${telemetry.lastActionLatencyMs}ms"
+                                null -> "Idle"
+                            },
+                            color = when (telemetry.lastActionSuccess) {
+                                true -> Color(0xFF00E676)
+                                false -> MaterialTheme.colorScheme.error
+                                null -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                    Text("Target App: ${telemetry.lastActionTargetApp} (fg: ${telemetry.activeForegroundPackage.ifBlank { "none" }})", style = MaterialTheme.typography.bodyMedium)
+                    Text("Target Element: ${telemetry.lastActionTargetElement}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Method Used: ${telemetry.lastActionMethod}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                 }
             }
         }

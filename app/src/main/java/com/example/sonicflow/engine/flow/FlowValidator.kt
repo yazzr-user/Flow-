@@ -149,15 +149,20 @@ class FlowValidator {
     ) {
         val cfg = block.config
         when (block.type) {
-            BlockType.CLICK_TEXT, BlockType.CLICK_UI_BUTTON, BlockType.TYPE_TEXT, BlockType.TEXT_APPEARED -> {
+            BlockType.CLICK_TEXT, BlockType.TYPE_TEXT, BlockType.TEXT_APPEARED -> {
                 if (cfg.textQuery.isBlank()) {
                     issues.add(ValidationIssue(block.id, ValidationSeverity.ERROR, "'${block.label}' requires a target text value."))
                 }
             }
-            BlockType.IF, BlockType.ELSE_IF -> {
+            BlockType.CLICK_UI_BUTTON -> {
+                if (cfg.textQuery.isBlank() && cfg.resourceIdQuery.isBlank()) {
+                    issues.add(ValidationIssue(block.id, ValidationSeverity.ERROR, "'${block.label}' requires text or a resource ID."))
+                }
+            }
+            BlockType.IF, BlockType.ELSE_IF, BlockType.NUMERIC_COMPARISON -> {
                 val op = cfg.conditionOperator
                 if ((op == ConditionOperator.TEXT_CONTAINS || op == ConditionOperator.TEXT_EQUALS || op == ConditionOperator.TEXT_NOT_CONTAINS) &&
-                    cfg.textQuery.isBlank()
+                    cfg.textQuery.isBlank() && cfg.resourceIdQuery.isBlank()
                 ) {
                     issues.add(ValidationIssue(block.id, ValidationSeverity.ERROR, "'${block.label}' requires comparison text."))
                 }

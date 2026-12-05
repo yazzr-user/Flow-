@@ -31,11 +31,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.ControlPointDuplicate
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Link
@@ -86,8 +89,11 @@ import androidx.compose.ui.unit.dp
 import com.example.sonicflow.model.BlockCategory
 import com.example.sonicflow.model.BlockType
 import com.example.sonicflow.model.BranchType
+import com.example.sonicflow.model.ConditionDataType
 import com.example.sonicflow.model.ConditionOperator
 import com.example.sonicflow.model.FlowBlock
+import com.example.sonicflow.model.NormalizedRegion
+import com.example.sonicflow.model.SubConditionRule
 import com.example.sonicflow.model.ValidationSeverity
 import com.example.sonicflow.ui.FlowEditorState
 import com.example.ui.theme.AmberVolt
@@ -111,6 +117,8 @@ fun FlowBuilderScreen(
     onRemoveConnection: (String) -> Unit,
     onCopyBlock: () -> Unit,
     onPasteBlock: () -> Unit,
+    onDuplicateBlock: () -> Unit,
+    onReorderBlock: (Boolean) -> Unit,
     onDeleteBlock: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
@@ -489,6 +497,15 @@ fun FlowBuilderScreen(
                         }
                     }
 
+                    IconButton(onClick = onDuplicateBlock, modifier = Modifier.testTag("duplicate_block_button")) {
+                        Icon(Icons.Filled.ControlPointDuplicate, contentDescription = "Duplicate block")
+                    }
+                    IconButton(onClick = { onReorderBlock(true) }, modifier = Modifier.testTag("move_block_up_button")) {
+                        Icon(Icons.Filled.ArrowUpward, contentDescription = "Move block earlier")
+                    }
+                    IconButton(onClick = { onReorderBlock(false) }, modifier = Modifier.testTag("move_block_down_button")) {
+                        Icon(Icons.Filled.ArrowDownward, contentDescription = "Move block later")
+                    }
                     IconButton(onClick = onCopyBlock) {
                         Icon(Icons.Filled.ContentCopy, contentDescription = "Copy block")
                     }
@@ -557,17 +574,27 @@ private fun buildBlockPreviewSummary(block: FlowBlock): String {
     val cfg = block.config
     return when (block.type.category) {
         BlockCategory.CONDITION -> when {
-            cfg.textQuery.isNotBlank() -> "${cfg.conditionOperator.name}: '${cfg.textQuery}'${if (cfg.requireSameContainer) " [Same Card]" else ""}"
+            block.type == BlockType.AND || block.type == BlockType.OR ->
+                "${block.type.displayName} (${cfg.subConditions.size.coerceAtLeast(1)} rules)"
+            cfg.textQuery.isNotBlank() ->
+                "${cfg.dataType.displayName} ${cfg.conditionOperator.symbol} '${cfg.textQuery}'${if (cfg.requireSameContainer) " [Card]" else ""}"
+            cfg.resourceIdQuery.isNotBlank() -> "ID: ${cfg.resourceIdQuery}"
             cfg.regexPattern.isNotBlank() -> "Regex: ${cfg.regexPattern}"
+            cfg.conditionOperator == ConditionOperator.NUMBER_BETWEEN || cfg.conditionOperator == ConditionOperator.NUMBER_OUTSIDE_RANGE ->
+                "${cfg.dataType.displayName} ${cfg.conditionOperator.symbol} [${cfg.numberA}..${cfg.numberB}]"
+            cfg.conditionOperator.symbol in setOf(">", ">=", "<", "<=", "=", "!=") ->
+                "${cfg.dataType.displayName} ${cfg.conditionOperator.symbol} ${cfg.numberA}"
             else -> block.type.summary
         }
         BlockCategory.ACTION -> when (block.type) {
             BlockType.CLICK_COORDINATE, BlockType.DOUBLE_CLICK, BlockType.LONG_PRESS ->
                 "(${cfg.coordinateX.toInt()}, ${cfg.coordinateY.toInt()}) • ${cfg.durationMs}ms"
-            BlockType.CLICK_TEXT, BlockType.CLICK_UI_BUTTON, BlockType.TYPE_TEXT ->
-                "Target: '${cfg.textQuery}'"
+            BlockType.CLICK_TEXT, BlockType.CLICK_UI_BUTTON, BlockType.TYPE_TEXT, BlockType.VERIFY_RESULT ->
+                "Target: '${cfg.textQuery.ifBlank { cfg.resourceIdQuery.ifBlank { "screen" } }}'"
             BlockType.WAIT -> "Delay ${cfg.delayMs}ms"
-            BlockType.SWIPE -> "(${cfg.coordinateX.toInt()},${cfg.coordinateY.toInt()})→(${cfg.endX.toInt()},${cfg.endY.toInt()})"
+            BlockType.SWIPE, BlockType.DRAG_AND_DROP ->
+                "(${cfg.coordinateX.toInt()},${cfg.coordinateY.toInt()})→(${cfg.endX.toInt()},${cfg.endY.toInt()})"
+            BlockType.SCROLL -> if (cfg.scrollForward) "Scroll Forward" else "Scroll Backward"
             else -> block.type.summary
         }
         BlockCategory.FLOW_CONTROL -> when (block.type) {
@@ -576,7 +603,11 @@ private fun buildBlockPreviewSummary(block: FlowBlock): String {
             BlockType.GOTO -> "Jump → ${cfg.targetBlockId.ifBlank { "unset" }}"
             else -> block.type.summary
         }
-        BlockCategory.TRIGGER -> if (cfg.textQuery.isNotBlank()) "Query: '${cfg.textQuery}'" else block.type.summary
+        BlockCategory.TRIGGER -> when {
+            block.type == BlockType.APP_OPENED -> "App: ${cfg.packageName.ifBlank { "Target App" }}"
+            cfg.textQuery.isNotBlank() -> "Query: '${cfg.textQuery}'"
+            else -> block.type.summary
+        }
     }
 }
 
@@ -651,6 +682,11 @@ private fun BlockConfigSheet(
     var label by remember(block) { mutableStateOf(block.label) }
     var note by remember(block) { mutableStateOf(block.note) }
     var cfg by remember(block) { mutableStateOf(block.config) }
+    var numAText by remember(block) { mutableStateOf(block.config.numberA.toString()) }
+    var numBText by remember(block) { mutableStateOf(block.config.numberB.toString()) }
+
+    val showConditionBuilder = block.type.category == BlockCategory.CONDITION ||
+        block.type == BlockType.WHILE || block.type == BlockType.WAIT_UNTIL
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
         Column(
@@ -678,23 +714,157 @@ private fun BlockConfigSheet(
                 singleLine = true
             )
 
-            if (block.type == BlockType.IF || block.type == BlockType.ELSE_IF || block.type == BlockType.WHILE || block.type == BlockType.WAIT_UNTIL) {
-                Text("Condition Operator", style = MaterialTheme.typography.labelLarge)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ConditionOperator.entries.forEach { op ->
-                        FilterChip(
-                            selected = cfg.conditionOperator == op,
-                            onClick = { cfg = cfg.copy(conditionOperator = op) },
-                            label = { Text(op.name.replace('_', ' ')) }
-                        )
+            // Universal Reusable Condition Builder
+            if (showConditionBuilder && block.type != BlockType.ELSE) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                    shape = MaterialTheme.shapes.medium
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Universal Condition Builder", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                        Text("Data Type", style = MaterialTheme.typography.labelLarge)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ConditionDataType.entries.forEach { dt ->
+                                FilterChip(
+                                    selected = cfg.dataType == dt,
+                                    onClick = { cfg = cfg.copy(dataType = dt) },
+                                    label = { Text(dt.displayName) }
+                                )
+                            }
+                        }
+
+                        Text("Operator", style = MaterialTheme.typography.labelLarge)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ConditionOperator.entries.forEach { op ->
+                                FilterChip(
+                                    selected = cfg.conditionOperator == op,
+                                    onClick = { cfg = cfg.copy(conditionOperator = op) },
+                                    label = { Text("${op.displayName} (${op.symbol})") }
+                                )
+                            }
+                        }
+
+                        if (cfg.dataType == ConditionDataType.COST_FARE_PRICE) {
+                            OutlinedTextField(
+                                value = cfg.currencySymbol,
+                                onValueChange = { cfg = cfg.copy(currencySymbol = it) },
+                                label = { Text("Currency Filter (optional, e.g. ₹, $, Rs)") },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true
+                            )
+                        }
+
+                        if (cfg.dataType == ConditionDataType.UI_ELEMENT_PROPERTY) {
+                            Text("UI Property", style = MaterialTheme.typography.labelLarge)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf("clickable", "editable", "scrollable", "viewId").forEach { prop ->
+                                    FilterChip(
+                                        selected = cfg.uiPropertyName.equals(prop, ignoreCase = true),
+                                        onClick = { cfg = cfg.copy(uiPropertyName = prop) },
+                                        label = { Text(prop) }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (cfg.dataType == ConditionDataType.TIME || cfg.dataType == ConditionDataType.DATE) {
+                            OutlinedTextField(
+                                value = cfg.secondaryText,
+                                onValueChange = { cfg = cfg.copy(secondaryText = it) },
+                                label = {
+                                    Text(if (cfg.dataType == ConditionDataType.TIME) "End Time (HH:mm for Between)" else "End Date (yyyy-MM-dd)")
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true
+                            )
+                        }
                     }
                 }
+            }
+
+            if (block.type == BlockType.AND || block.type == BlockType.OR) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                    shape = MaterialTheme.shapes.medium
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Composite Sub-Rules (${cfg.subConditions.size})", style = MaterialTheme.typography.titleMedium)
+                            OutlinedButton(
+                                onClick = {
+                                    val newRule = SubConditionRule(
+                                        dataType = cfg.dataType,
+                                        operator = cfg.conditionOperator,
+                                        value = cfg.textQuery.ifBlank { numAText },
+                                        secondaryValue = cfg.secondaryText.ifBlank { numBText },
+                                        currencyFilter = cfg.currencySymbol,
+                                        caseSensitive = cfg.caseSensitive
+                                    )
+                                    cfg = cfg.copy(subConditions = cfg.subConditions + newRule)
+                                }
+                            ) {
+                                Text("+ Add Rule")
+                            }
+                        }
+                        cfg.subConditions.forEachIndexed { idx, rule ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${idx + 1}. ${rule.dataType.displayName} ${rule.operator.symbol} '${rule.value}'" +
+                                        if (rule.secondaryValue.isNotBlank()) " .. '${rule.secondaryValue}'" else "",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = {
+                                    cfg = cfg.copy(subConditions = cfg.subConditions.filterIndexed { i, _ -> i != idx })
+                                }) {
+                                    Text("Remove")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (block.type == BlockType.APP_OPENED) {
+                OutlinedTextField(
+                    value = cfg.packageName,
+                    onValueChange = { cfg = cfg.copy(packageName = it) },
+                    label = { Text("Target App Package (blank = uses selected target app)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
             }
 
             OutlinedTextField(
                 value = cfg.textQuery,
                 onValueChange = { cfg = cfg.copy(textQuery = it) },
-                label = { Text("Target Text / Button / Keyword") },
+                label = {
+                    Text(
+                        when (cfg.dataType) {
+                            ConditionDataType.TIME -> "Target / Start Time (HH:mm) or Text"
+                            ConditionDataType.DATE -> "Target / Start Date (yyyy-MM-dd) or Text"
+                            else -> "Target Text / Button / Keyword"
+                        }
+                    )
+                },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+
+            OutlinedTextField(
+                value = cfg.resourceIdQuery,
+                onValueChange = { cfg = cfg.copy(resourceIdQuery = it) },
+                label = { Text("Android Resource ID (viewId, optional)") },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true
             )
@@ -709,16 +879,22 @@ private fun BlockConfigSheet(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
-                    value = cfg.numberA.toString(),
-                    onValueChange = { s -> s.toDoubleOrNull()?.let { cfg = cfg.copy(numberA = it) } },
+                    value = numAText,
+                    onValueChange = { s ->
+                        numAText = s
+                        s.toDoubleOrNull()?.let { cfg = cfg.copy(numberA = it) }
+                    },
                     label = { Text("Number A / Min") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.weight(1f),
                     singleLine = true
                 )
                 OutlinedTextField(
-                    value = cfg.numberB.toString(),
-                    onValueChange = { s -> s.toDoubleOrNull()?.let { cfg = cfg.copy(numberB = it) } },
+                    value = numBText,
+                    onValueChange = { s ->
+                        numBText = s
+                        s.toDoubleOrNull()?.let { cfg = cfg.copy(numberB = it) }
+                    },
                     label = { Text("Number B / Max") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.weight(1f),
@@ -753,6 +929,35 @@ private fun BlockConfigSheet(
                 )
             }
 
+            if (block.type == BlockType.SWIPE || block.type == BlockType.DRAG_AND_DROP) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = cfg.endX.toInt().toString(),
+                        onValueChange = { s -> s.toFloatOrNull()?.let { cfg = cfg.copy(endX = it) } },
+                        label = { Text("End X") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = cfg.endY.toInt().toString(),
+                        onValueChange = { s -> s.toFloatOrNull()?.let { cfg = cfg.copy(endY = it) } },
+                        label = { Text("End Y") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = cfg.durationMs.toString(),
+                        onValueChange = { s -> s.toLongOrNull()?.let { cfg = cfg.copy(durationMs = it.coerceIn(40L, 5000L)) } },
+                        label = { Text("Duration ms") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                }
+            }
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = cfg.repeatCount.toString(),
@@ -770,6 +975,50 @@ private fun BlockConfigSheet(
                     modifier = Modifier.weight(1f),
                     singleLine = true
                 )
+            }
+
+            if (block.type == BlockType.SCROLL) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Scroll Forward (off = Backward)", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = cfg.scrollForward,
+                        onCheckedChange = { cfg = cfg.copy(scrollForward = it) }
+                    )
+                }
+            }
+
+            if (block.type == BlockType.SHOW_NOTIFICATION) {
+                OutlinedTextField(
+                    value = cfg.notificationMessage,
+                    onValueChange = { cfg = cfg.copy(notificationMessage = it) },
+                    label = { Text("Notification Message") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+            }
+
+            if (cfg.conditionOperator == ConditionOperator.SCREEN_REGION_MATCHES ||
+                block.type == BlockType.SCREEN_REGION_MATCHES ||
+                block.type == BlockType.IMAGE_EXISTS
+            ) {
+                Text("Screen Region: Top ${(cfg.region.top * 100).toInt()}% – Bottom ${(cfg.region.bottom * 100).toInt()}%", style = MaterialTheme.typography.labelLarge)
+                Slider(
+                    value = cfg.region.top,
+                    onValueChange = { t -> cfg = cfg.copy(region = cfg.region.copy(top = t.coerceAtMost(cfg.region.bottom - 0.1f))) },
+                    valueRange = 0f..0.85f
+                )
+                Slider(
+                    value = cfg.region.bottom,
+                    onValueChange = { b -> cfg = cfg.copy(region = cfg.region.copy(bottom = b.coerceAtLeast(cfg.region.top + 0.1f))) },
+                    valueRange = 0.15f..1f
+                )
+                TextButton(onClick = { cfg = cfg.copy(region = NormalizedRegion()) }) {
+                    Text("Reset Full Screen Region")
+                }
             }
 
             Row(

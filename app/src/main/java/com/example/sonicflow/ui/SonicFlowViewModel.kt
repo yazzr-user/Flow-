@@ -23,6 +23,7 @@ import com.example.sonicflow.engine.click.ClickEngineConfig
 import com.example.sonicflow.engine.click.ClickEngineMetrics
 import com.example.sonicflow.engine.click.ClickMode
 import com.example.sonicflow.engine.click.ClickPoint
+import com.example.sonicflow.engine.click.HardwarePressureCapability
 import com.example.sonicflow.engine.debug.DebugTelemetryState
 import com.example.sonicflow.engine.ocr.OcrMonitorConfig
 import com.example.sonicflow.engine.ocr.OcrSnapshotResult
@@ -86,6 +87,8 @@ class SonicFlowViewModel(application: Application) : AndroidViewModel(applicatio
     val isOcrMonitoring: StateFlow<Boolean> = container.screenMonitoringEngine.isMonitoring
 
     val performanceSnapshot: StateFlow<DevicePerformanceSnapshot> = container.performanceManager.snapshot
+
+    val hardwarePressureCapability: HardwarePressureCapability = container.hardwarePressureCapability
 
     private val _permissions = MutableStateFlow(container.permissionManager.getStatus())
     val permissions: StateFlow<PermissionSnapshot> = _permissions.asStateFlow()
@@ -166,6 +169,10 @@ class SonicFlowViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun launchTargetApp(): Boolean = container.launchTargetApp(preferences.value.selectedTargetPackage)
+
+    fun runCrossAppDiagnosticScan() = container.runLiveCrossAppDiagnosticScan()
+
     fun toggleFloatingPanel(show: Boolean) = container.toggleFloatingPanel(show)
 
     // Click Engine Controls
@@ -222,6 +229,51 @@ class SonicFlowViewModel(application: Application) : AndroidViewModel(applicatio
                 testMode = preferences.value.testModeEnabled
             )
             container.telemetryStore.log("INFO", "TestPad", res.toString())
+        }
+    }
+
+    fun runOneShotTestGesture(point: ClickPoint) {
+        viewModelScope.launch {
+            container.clickEngine.clearEmergencyFlag()
+            val cfg = _clickConfig.value
+            val dur = when (point.kind) {
+                ClickActionKind.LONG_PRESS -> maxOf(point.pressDurationMs, cfg.longPressDurationMs)
+                ClickActionKind.SWIPE, ClickActionKind.DRAG_AND_DROP, ClickActionKind.MULTI_TOUCH_PINCH -> cfg.swipeDurationMs
+                else -> cfg.clickDurationMs
+            }
+            val res = if (point.kind == ClickActionKind.MULTI_TOUCH_PINCH && !preferences.value.testModeEnabled) {
+                container.accessibilityGateway.dispatchMultiTouch(
+                    listOf(
+                        com.example.sonicflow.engine.accessibility.TouchStrokeSpec(
+                            startX = point.x,
+                            startY = point.y,
+                            endX = point.endX,
+                            endY = point.endY,
+                            startTimeMs = 0L,
+                            durationMs = dur.coerceIn(120L, 2500L)
+                        ),
+                        com.example.sonicflow.engine.accessibility.TouchStrokeSpec(
+                            startX = point.secondFingerStartX,
+                            startY = point.secondFingerStartY,
+                            endX = point.secondFingerEndX,
+                            endY = point.secondFingerEndY,
+                            startTimeMs = 0L,
+                            durationMs = dur.coerceIn(120L, 2500L)
+                        )
+                    )
+                )
+            } else {
+                container.clickEngine.executeSingleAction(
+                    kind = point.kind,
+                    x = point.x,
+                    y = point.y,
+                    endX = point.endX,
+                    endY = point.endY,
+                    durationMs = dur,
+                    testMode = preferences.value.testModeEnabled
+                )
+            }
+            container.telemetryStore.log("INFO", "GestureTest", res.toString())
         }
     }
 
@@ -450,6 +502,38 @@ class SonicFlowViewModel(application: Application) : AndroidViewModel(applicatio
         )
         mutateWorkflow { wf -> wf.copy(blocks = wf.blocks + clone) }
         _editorState.update { it.copy(selectedBlockId = clone.id, statusBanner = "Pasted '${clone.label}'") }
+    }
+
+    fun duplicateSelectedBlock() {
+        val id = _editorState.value.selectedBlockId ?: return
+        val src = _editorState.value.workflow.blocks.firstOrNull { it.id == id } ?: return
+        val clone = src.copy(
+            id = "b_${UUID.randomUUID().toString().take(6)}",
+            label = "${src.label} (Copy)",
+            x = src.x + 60f,
+            y = src.y + 120f
+        )
+        mutateWorkflow { wf -> wf.copy(blocks = wf.blocks + clone) }
+        _editorState.update { it.copy(selectedBlockId = clone.id, statusBanner = "Duplicated '${src.label}'") }
+    }
+
+    fun reorderSelectedBlock(moveEarlier: Boolean) {
+        val id = _editorState.value.selectedBlockId ?: return
+        mutateWorkflow { wf ->
+            val list = wf.blocks.toMutableList()
+            val idx = list.indexOfFirst { it.id == id }
+            if (idx < 0) return@mutateWorkflow wf
+            val targetIdx = if (moveEarlier) (idx - 1).coerceAtLeast(0) else (idx + 1).coerceAtMost(list.lastIndex)
+            if (idx == targetIdx) return@mutateWorkflow wf
+            val a = list[idx]
+            val b = list[targetIdx]
+            list[idx] = b.copy(y = a.y)
+            list[targetIdx] = a.copy(y = b.y)
+            wf.copy(blocks = list)
+        }
+        _editorState.update {
+            it.copy(statusBanner = if (moveEarlier) "Moved block earlier" else "Moved block later")
+        }
     }
 
     fun deleteSelectedBlock() {

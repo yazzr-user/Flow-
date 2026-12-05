@@ -86,7 +86,7 @@ object ExampleWorkflows {
         )
         val bVerifyNext = FlowBlock(
             id = "b_verify_next",
-            type = BlockType.SCREEN_CHANGED,
+            type = BlockType.VERIFY_RESULT,
             label = "Verify Next Screen",
             x = 80f,
             y = 1310f,
@@ -231,8 +231,80 @@ object ExampleWorkflows {
         )
     }
 
+    fun createUniversalConditionExample(): WorkflowDefinition {
+        val now = System.currentTimeMillis()
+        val bStart = FlowBlock("u_start", BlockType.START, "Start", 180f, 40f)
+        val bRead = FlowBlock("u_read", BlockType.READ_SCREEN_TEXT, "Read External Screen", 180f, 210f)
+        val bIfCost = FlowBlock(
+            id = "u_if_cost",
+            type = BlockType.IF,
+            label = "IF Cost >= 100",
+            x = 180f,
+            y = 390f,
+            config = BlockConfig(
+                dataType = com.example.sonicflow.model.ConditionDataType.COST_FARE_PRICE,
+                conditionOperator = ConditionOperator.NUMBER_GREATER_OR_EQUAL,
+                numberA = 100.0,
+                requireSameContainer = true
+            )
+        )
+        val bIfBattery = FlowBlock(
+            id = "u_if_battery",
+            type = BlockType.IF,
+            label = "IF Battery >= 20%",
+            x = 80f,
+            y = 580f,
+            config = BlockConfig(
+                dataType = com.example.sonicflow.model.ConditionDataType.PERCENTAGE,
+                conditionOperator = ConditionOperator.NUMBER_GREATER_OR_EQUAL,
+                numberA = 20.0,
+                requireSameContainer = false
+            )
+        )
+        val bClickAccept = FlowBlock(
+            id = "u_click_accept",
+            type = BlockType.CLICK_UI_BUTTON,
+            label = "Click Accept",
+            x = 80f,
+            y = 770f,
+            config = BlockConfig(textQuery = "Accept", requireSameContainer = true)
+        )
+        val bNotifyLow = FlowBlock(
+            id = "u_notify_low",
+            type = BlockType.SHOW_NOTIFICATION,
+            label = "Notify Low Battery",
+            x = 400f,
+            y = 770f,
+            config = BlockConfig(notificationMessage = "Skipped action: battery below 20%")
+        )
+        val bEnd = FlowBlock("u_end", BlockType.END, "End", 220f, 960f)
+
+        return WorkflowDefinition(
+            id = "example_universal_conditions",
+            name = "Universal Rule: Cost >= 100 & Battery >= 20%",
+            description = "Demonstrates universal numeric currency parsing, battery percentage gating, and 4-tier button clicking.",
+            targetPackageName = "",
+            targetAppName = "Any Active App",
+            enabled = false,
+            blocks = listOf(bStart, bRead, bIfCost, bIfBattery, bClickAccept, bNotifyLow, bEnd),
+            connections = listOf(
+                FlowConnection("uc1", bStart.id, bRead.id, BranchType.NEXT),
+                FlowConnection("uc2", bRead.id, bIfCost.id, BranchType.NEXT),
+                FlowConnection("uc3", bIfCost.id, bIfBattery.id, BranchType.YES),
+                FlowConnection("uc4", bIfCost.id, bEnd.id, BranchType.NO),
+                FlowConnection("uc5", bIfBattery.id, bClickAccept.id, BranchType.YES),
+                FlowConnection("uc6", bIfBattery.id, bNotifyLow.id, BranchType.NO),
+                FlowConnection("uc7", bClickAccept.id, bEnd.id, BranchType.NEXT),
+                FlowConnection("uc8", bNotifyLow.id, bEnd.id, BranchType.NEXT)
+            ),
+            createdAt = now,
+            updatedAt = now
+        )
+    }
+
     fun allSeeded(): List<WorkflowDefinition> = listOf(
         createFareOfferExample(),
-        createGeneralScrollAndDismissExample()
+        createGeneralScrollAndDismissExample(),
+        createUniversalConditionExample()
     )
 }

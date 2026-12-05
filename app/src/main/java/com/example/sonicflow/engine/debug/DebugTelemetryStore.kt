@@ -54,11 +54,27 @@ data class OcrDetectedItem(
 
 data class UiElementSummary(
     val text: String,
+    val contentDescription: String,
     val viewId: String,
     val className: String,
     val bounds: ScreenRect,
     val isClickable: Boolean,
     val containerId: String
+)
+
+data class CrossAppDiagnosticReport(
+    val accessibilityConnected: Boolean = false,
+    val activeWindowPackage: String = "",
+    val externalWindowFound: Boolean = false,
+    val isSelfInForeground: Boolean = false,
+    val exposedNodeCount: Int = 0,
+    val clickableNodeCount: Int = 0,
+    val ocrNodeCount: Int = 0,
+    val hardwarePressureSupported: Boolean = false,
+    val pressureAxisSummary: String = "Not checked",
+    val diagnosticSummary: String = "Enable Accessibility Service and switch to a target app to inspect external UI.",
+    val blockingReason: String? = null,
+    val updatedAtMs: Long = System.currentTimeMillis()
 )
 
 data class DebugLogEntry(
@@ -81,7 +97,7 @@ data class DebugTelemetryState(
     val ocrDetectedText: String = "",
     val ocrItems: List<OcrDetectedItem> = emptyList(),
     val detectedUiElements: List<UiElementSummary> = emptyList(),
-    val selectedTargetApp: String = "Any Active App",
+    val selectedTargetApp: String = "Any External App",
     val activeForegroundPackage: String = "",
     val lastClickCoordinate: String = "—",
     val clickCount: Long = 0L,
@@ -96,6 +112,13 @@ data class DebugTelemetryState(
     val executionResult: String = "Ready",
     val errorMessage: String? = null,
     val lastSuccessfulAction: String = "None",
+    // Cross-App Action Dispatcher Telemetry
+    val lastActionTargetApp: String = "—",
+    val lastActionTargetElement: String = "—",
+    val lastActionMethod: String = "—",
+    val lastActionSuccess: Boolean? = null,
+    val lastActionLatencyMs: Long = 0L,
+    val crossAppDiagnostics: CrossAppDiagnosticReport = CrossAppDiagnosticReport(),
     val testModeEnabled: Boolean = false,
     val accessibilityConnected: Boolean = false,
     val mediaProjectionActive: Boolean = false,
@@ -121,7 +144,7 @@ class DebugTelemetryStore {
             message = message
         )
         logBuffer.add(0, entry)
-        while (logBuffer.size > 150) {
+        while (logBuffer.size > 180) {
             logBuffer.removeAt(logBuffer.lastIndex)
         }
         val snapshot = logBuffer.toList()

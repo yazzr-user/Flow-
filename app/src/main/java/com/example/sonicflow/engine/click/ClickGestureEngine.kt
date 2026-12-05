@@ -1,8 +1,12 @@
 package com.example.sonicflow.engine.click
 
 import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
 import com.example.sonicflow.engine.accessibility.AccessibilityGateway
 import com.example.sonicflow.engine.accessibility.ActionExecutionResult
+import com.example.sonicflow.engine.accessibility.ClickExecutionMethod
+import com.example.sonicflow.engine.accessibility.TouchStrokeSpec
 import com.example.sonicflow.engine.debug.DebugTelemetryStore
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -24,6 +28,42 @@ interface MonotonicClock {
 
 class AndroidMonotonicClock : MonotonicClock {
     override fun elapsedNanos(): Long = SystemClock.elapsedRealtimeNanos()
+}
+
+object HardwareTouchCapabilityInspector {
+    fun inspect(): HardwarePressureCapability {
+        return try {
+            var touchFound = false
+            var maxPressure = 0f
+            var resolution = 0f
+            for (id in InputDevice.getDeviceIds()) {
+                val dev = InputDevice.getDevice(id) ?: continue
+                val isTouchOrStylus = (dev.sources and InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN ||
+                    (dev.sources and InputDevice.SOURCE_STYLUS) == InputDevice.SOURCE_STYLUS
+                if (isTouchOrStylus) {
+                    touchFound = true
+                    val range = dev.getMotionRange(MotionEvent.AXIS_PRESSURE)
+                    if (range != null && range.range > 0f) {
+                        maxPressure = maxOf(maxPressure, range.max)
+                        resolution = maxOf(resolution, range.resolution)
+                    }
+                }
+            }
+            val pressureExposed = touchFound && maxPressure > 0f && resolution > 0f
+            HardwarePressureCapability(
+                touchscreenDetected = touchFound,
+                pressureAxisExposed = pressureExposed,
+                pressureRangeSummary = if (pressureExposed) {
+                    "Touch input reports AXIS_PRESSURE (max=${maxPressure}, res=${resolution}), but Android Accessibility GestureDescription injects path strokes without custom force pressure."
+                } else {
+                    "Hardware Force Touch / true pressure injection is not exposed on this device/API. Using duration-based touch & Long Press."
+                },
+                recommendedAlternative = "Use Long Press (450–2500ms) or Configurable Touch Duration instead of synthetic Force Touch."
+            )
+        } catch (_: Throwable) {
+            HardwarePressureCapability()
+        }
+    }
 }
 
 class ClickGestureEngine(
@@ -63,7 +103,7 @@ class ClickGestureEngine(
         }
         telemetryStore.log(
             if (config.testMode) "TEST" else "INFO",
-            "ClickEngine",
+            "GestureEngine",
             "Started ${config.mode.displayName} (target ${clampedInterval}ms, count=${if (config.unlimited) "∞" else config.maxExecutionCount})"
         )
 
@@ -87,9 +127,9 @@ class ClickGestureEngine(
 
                 val pointsToRun = when (config.mode) {
                     ClickMode.SINGLE_POINT -> listOf(activePoints.first())
-                    ClickMode.AUTO_SWIPE -> listOf(
-                        activePoints.first().copy(kind = ClickActionKind.SWIPE)
-                    )
+                    ClickMode.AUTO_SWIPE -> listOf(activePoints.first().copy(kind = ClickActionKind.SWIPE))
+                    ClickMode.DRAG_DROP -> listOf(activePoints.first().copy(kind = ClickActionKind.DRAG_AND_DROP))
+                    ClickMode.MULTI_TOUCH -> listOf(activePoints.first().copy(kind = ClickActionKind.MULTI_TOUCH_PINCH))
                     ClickMode.MULTI_POINT, ClickMode.REPEAT_SEQUENCE -> activePoints
                 }
 
@@ -118,6 +158,7 @@ class ClickGestureEngine(
                                     totalAttempted = it.totalAttempted + 1,
                                     totalSucceeded = it.totalSucceeded + 1,
                                     lastCoordinate = coordText,
+                                    lastGestureMethod = pt.kind.displayName,
                                     lastError = null
                                 )
                             }
@@ -126,6 +167,10 @@ class ClickGestureEngine(
                                     clickCount = it.clickCount + 1,
                                     actualClickIntervalMs = measuredIntervalMs,
                                     lastClickCoordinate = coordText,
+                                    lastActionTargetElement = pt.label,
+                                    lastActionMethod = pt.kind.displayName,
+                                    lastActionSuccess = true,
+                                    lastActionLatencyMs = result.latencyMs,
                                     lastSuccessfulAction = result.detail,
                                     executionResult = result.detail
                                 )
@@ -138,6 +183,7 @@ class ClickGestureEngine(
                                     totalAttempted = it.totalAttempted + 1,
                                     totalFailed = it.totalFailed + 1,
                                     lastCoordinate = coordText,
+                                    lastGestureMethod = pt.kind.displayName,
                                     lastError = result.reason
                                 )
                             }
@@ -146,11 +192,14 @@ class ClickGestureEngine(
                                     failedClickCount = it.failedClickCount + 1,
                                     actualClickIntervalMs = measuredIntervalMs,
                                     lastClickCoordinate = coordText,
+                                    lastActionTargetElement = pt.label,
+                                    lastActionMethod = pt.kind.displayName,
+                                    lastActionSuccess = false,
                                     errorMessage = result.reason,
                                     executionResult = "Failed: ${result.reason}"
                                 )
                             }
-                            telemetryStore.log("ERROR", "ClickEngine", result.reason)
+                            telemetryStore.log("ERROR", "GestureEngine", result.reason)
                             if (!result.recoverable) {
                                 emergencyStopped.set(true)
                                 break
@@ -175,7 +224,7 @@ class ClickGestureEngine(
             }
 
             _metrics.update { it.copy(isRunning = false, isPaused = false) }
-            telemetryStore.log("INFO", "ClickEngine", "Click engine finished ($cycleCount cycles)")
+            telemetryStore.log("INFO", "GestureEngine", "Gesture engine finished ($cycleCount cycles)")
         }
     }
 
@@ -185,14 +234,19 @@ class ClickGestureEngine(
         y: Float,
         endX: Float = x,
         endY: Float = y,
-        durationMs: Long = 40L,
+        durationMs: Long = 45L,
         testMode: Boolean = false
     ): ActionExecutionResult {
         if (emergencyStopped.get()) {
             return ActionExecutionResult.Failure("Emergency stop active", recoverable = false)
         }
-        val pt = ClickPoint("one_shot", kind.displayName, kind, x, y, endX, endY, durationMs, 0L)
-        val cfg = ClickEngineConfig(testMode = testMode, clickDurationMs = durationMs, swipeDurationMs = durationMs)
+        val pt = ClickPoint("one_shot", kind.displayName, kind, x, y, endX, endY, pressDurationMs = durationMs, delayAfterMs = 0L)
+        val cfg = ClickEngineConfig(
+            testMode = testMode,
+            clickDurationMs = durationMs,
+            longPressDurationMs = durationMs.coerceAtLeast(500L),
+            swipeDurationMs = durationMs.coerceAtLeast(150L)
+        )
         return executePoint(pt, cfg)
     }
 
@@ -202,7 +256,9 @@ class ClickGestureEngine(
     ): ActionExecutionResult {
         if (config.testMode) {
             return ActionExecutionResult.Success(
-                "[TEST MODE] Simulated ${point.kind.displayName} at (${point.x.toInt()}, ${point.y.toInt()})"
+                detail = "[TEST MODE] Simulated ${point.kind.displayName} at (${point.x.toInt()}, ${point.y.toInt()})",
+                method = ClickExecutionMethod.TEST_MODE_SIMULATION,
+                targetElement = point.label
             )
         }
         if (!accessibilityGateway.isConnected()) {
@@ -215,13 +271,13 @@ class ClickGestureEngine(
             ClickActionKind.TAP -> accessibilityGateway.clickCoordinate(
                 point.x,
                 point.y,
-                point.pressDurationMs.coerceAtLeast(config.clickDurationMs).coerceIn(10L, 1500L)
+                point.pressDurationMs.coerceAtLeast(config.clickDurationMs).coerceIn(10L, 4000L)
             )
             ClickActionKind.DOUBLE_TAP -> accessibilityGateway.doubleClickCoordinate(point.x, point.y)
             ClickActionKind.LONG_PRESS -> accessibilityGateway.longPressCoordinate(
                 point.x,
                 point.y,
-                point.pressDurationMs.coerceAtLeast(500L)
+                maxOf(point.pressDurationMs, config.longPressDurationMs).coerceIn(450L, 4500L)
             )
             ClickActionKind.SWIPE -> accessibilityGateway.swipe(
                 point.x,
@@ -230,19 +286,49 @@ class ClickGestureEngine(
                 point.endY,
                 config.swipeDurationMs.coerceIn(50L, 3000L)
             )
+            ClickActionKind.SCROLL_FORWARD -> accessibilityGateway.scrollContainer(forward = true)
+            ClickActionKind.SCROLL_BACKWARD -> accessibilityGateway.scrollContainer(forward = false)
+            ClickActionKind.DRAG_AND_DROP -> accessibilityGateway.dragAndDrop(
+                x1 = point.x,
+                y1 = point.y,
+                x2 = point.endX,
+                y2 = point.endY,
+                holdDurationMs = config.dragHoldMs.coerceIn(100L, 2000L),
+                dragDurationMs = config.swipeDurationMs.coerceIn(150L, 3000L)
+            )
+            ClickActionKind.MULTI_TOUCH_PINCH -> accessibilityGateway.dispatchMultiTouch(
+                listOf(
+                    TouchStrokeSpec(
+                        startX = point.x,
+                        startY = point.y,
+                        endX = point.endX,
+                        endY = point.endY,
+                        startTimeMs = 0L,
+                        durationMs = config.swipeDurationMs.coerceIn(120L, 2500L)
+                    ),
+                    TouchStrokeSpec(
+                        startX = point.secondFingerStartX,
+                        startY = point.secondFingerStartY,
+                        endX = point.secondFingerEndX,
+                        endY = point.secondFingerEndY,
+                        startTimeMs = 0L,
+                        durationMs = config.swipeDurationMs.coerceIn(120L, 2500L)
+                    )
+                )
+            )
         }
     }
 
     fun pause() {
         paused.set(true)
         _metrics.update { it.copy(isPaused = true) }
-        telemetryStore.log("INFO", "ClickEngine", "Paused")
+        telemetryStore.log("INFO", "GestureEngine", "Paused")
     }
 
     fun resume() {
         paused.set(false)
         _metrics.update { it.copy(isPaused = false) }
-        telemetryStore.log("INFO", "ClickEngine", "Resumed")
+        telemetryStore.log("INFO", "GestureEngine", "Resumed")
     }
 
     fun stop() = stopInternal(isEmergency = false)
@@ -256,7 +342,7 @@ class ClickGestureEngine(
     private fun stopInternal(isEmergency: Boolean) {
         if (isEmergency) {
             emergencyStopped.set(true)
-            telemetryStore.log("WARN", "ClickEngine", "EMERGENCY STOP triggered")
+            telemetryStore.log("WARN", "GestureEngine", "EMERGENCY STOP triggered")
         }
         paused.set(false)
         activeJob?.cancel()

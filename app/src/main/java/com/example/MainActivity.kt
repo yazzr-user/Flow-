@@ -215,7 +215,7 @@ private fun SonicFlowRootScreen(viewModel: SonicFlowViewModel) {
         listOf(
             NavDestItem("Home", Icons.Filled.Home, Icons.Outlined.Home, HomeRoute, "nav_home"),
             NavDestItem("Builder", Icons.Filled.AccountTree, Icons.Outlined.AccountTree, FlowBuilderRoute, "nav_builder"),
-            NavDestItem("Clicker", Icons.Filled.TouchApp, Icons.Outlined.TouchApp, AutoClickerRoute, "nav_clicker"),
+            NavDestItem("Gestures", Icons.Filled.TouchApp, Icons.Outlined.TouchApp, AutoClickerRoute, "nav_clicker"),
             NavDestItem("OCR", Icons.Filled.Visibility, Icons.Outlined.Visibility, OcrMonitorRoute, "nav_ocr"),
             NavDestItem("Flows", Icons.Filled.FolderOpen, Icons.Outlined.FolderOpen, WorkflowsRoute, "nav_workflows"),
             NavDestItem("Settings", Icons.Filled.Settings, Icons.Outlined.Settings, SettingsRoute(), "nav_settings")
@@ -330,8 +330,18 @@ private fun SonicFlowRootScreen(viewModel: SonicFlowViewModel) {
                             onSelectTargetApp = viewModel::setTargetApp,
                             onToggleFloatingPanel = viewModel::toggleFloatingPanel,
                             onToggleTestMode = viewModel::setTestMode,
+                            onLaunchTargetApp = {
+                                val ok = viewModel.launchTargetApp()
+                                if (!ok) {
+                                    Toast.makeText(context, "Unable to launch selected app", Toast.LENGTH_SHORT).show()
+                                }
+                            },
                             onNavigateToPermissions = {
                                 navController.navigate(SettingsRoute(SettingsTab.PERMISSIONS.name))
+                            },
+                            onNavigateToDiagnostics = {
+                                viewModel.runCrossAppDiagnosticScan()
+                                navController.navigate(SettingsRoute(SettingsTab.DIAGNOSTICS.name))
                             },
                             onNavigateToDebug = {
                                 navController.navigate(SettingsRoute(SettingsTab.LIVE_DEBUG.name))
@@ -354,6 +364,8 @@ private fun SonicFlowRootScreen(viewModel: SonicFlowViewModel) {
                             onRemoveConnection = viewModel::removeConnection,
                             onCopyBlock = viewModel::copySelectedBlock,
                             onPasteBlock = viewModel::pasteCopiedBlock,
+                            onDuplicateBlock = viewModel::duplicateSelectedBlock,
+                            onReorderBlock = viewModel::reorderSelectedBlock,
                             onDeleteBlock = viewModel::deleteSelectedBlock,
                             onUndo = viewModel::undoEditor,
                             onRedo = viewModel::redoEditor,
@@ -370,6 +382,7 @@ private fun SonicFlowRootScreen(viewModel: SonicFlowViewModel) {
                         AutoClickerScreen(
                             config = clickConfig,
                             metrics = clickMetrics,
+                            hardwarePressureCapability = viewModel.hardwarePressureCapability,
                             testMode = prefs.testModeEnabled,
                             onUpdateConfig = viewModel::updateClickConfig,
                             onAddPoint = viewModel::addClickPoint,
@@ -380,7 +393,8 @@ private fun SonicFlowRootScreen(viewModel: SonicFlowViewModel) {
                             onResume = viewModel::resumeClickEngine,
                             onStop = viewModel::stopClickEngine,
                             onEmergencyStop = viewModel::emergencyStop,
-                            onOneShotTap = viewModel::runOneShotTestTap
+                            onOneShotTap = viewModel::runOneShotTestTap,
+                            onOneShotGesture = viewModel::runOneShotTestGesture
                         )
                     }
 
@@ -452,6 +466,13 @@ private fun SonicFlowRootScreen(viewModel: SonicFlowViewModel) {
                             onRequestNotifications = requestNotifications,
                             onOpenBatterySettings = viewModel::openBatterySettings,
                             onRefreshPermissions = viewModel::refreshSystemStatus,
+                            onScanCrossApp = viewModel::runCrossAppDiagnosticScan,
+                            onLaunchTargetApp = {
+                                val ok = viewModel.launchTargetApp()
+                                if (!ok) {
+                                    Toast.makeText(context, "Select an installed target app first", Toast.LENGTH_SHORT).show()
+                                }
+                            },
                             onSetPerformanceMode = viewModel::setPerformanceMode,
                             onSetTestMode = viewModel::setTestMode,
                             onClearLogs = viewModel::clearAllLogs,

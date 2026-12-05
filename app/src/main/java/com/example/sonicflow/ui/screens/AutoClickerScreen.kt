@@ -48,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -60,6 +61,7 @@ import com.example.sonicflow.engine.click.ClickEngineConfig
 import com.example.sonicflow.engine.click.ClickEngineMetrics
 import com.example.sonicflow.engine.click.ClickMode
 import com.example.sonicflow.engine.click.ClickPoint
+import com.example.sonicflow.engine.click.HardwarePressureCapability
 import kotlin.math.roundToInt
 
 private val SPEED_PRESETS = listOf(10L, 20L, 30L, 50L, 100L, 250L, 500L, 1000L)
@@ -68,6 +70,7 @@ private val SPEED_PRESETS = listOf(10L, 20L, 30L, 50L, 100L, 250L, 500L, 1000L)
 fun AutoClickerScreen(
     config: ClickEngineConfig,
     metrics: ClickEngineMetrics,
+    hardwarePressureCapability: HardwarePressureCapability,
     testMode: Boolean,
     onUpdateConfig: ((ClickEngineConfig) -> ClickEngineConfig) -> Unit,
     onAddPoint: () -> Unit,
@@ -78,11 +81,13 @@ fun AutoClickerScreen(
     onResume: () -> Unit,
     onStop: () -> Unit,
     onEmergencyStop: () -> Unit,
-    onOneShotTap: (Float, Float) -> Unit
+    onOneShotTap: (Float, Float) -> Unit,
+    onOneShotGesture: (ClickPoint) -> Unit
 ) {
     var intervalInput by remember(config.targetIntervalMs) { mutableStateOf(config.targetIntervalMs.toString()) }
     var padOrigin by remember { mutableStateOf(Offset.Zero) }
-    var localPadTap by remember { mutableStateOf(Offset(180f, 120f)) }
+    var localPadTap by remember { mutableStateOf(Offset(140f, 110f)) }
+    var localPadEnd by remember { mutableStateOf(Offset(340f, 110f)) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -141,7 +146,7 @@ fun AutoClickerScreen(
                     }
 
                     Text(
-                        text = "Note: 10ms is a monotonic scheduler target. Actual Android touch completion depends on OS accessibility gesture dispatch & hardware refresh rate.",
+                        text = "Method: ${metrics.lastGestureMethod} • Target ${metrics.requestedIntervalMs}ms",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -156,10 +161,48 @@ fun AutoClickerScreen(
             }
         }
 
+        // Honest Hardware Pressure / Touch Capability Notice
+        item {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border = BorderStroke(
+                    1.dp,
+                    if (hardwarePressureCapability.pressureAxisExposed) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                    else Color(0xFFFFB300).copy(alpha = 0.5f)
+                ),
+                shape = MaterialTheme.shapes.medium
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Touch & Pressure Capability", style = MaterialTheme.typography.titleMedium)
+                        StatusBadge(
+                            text = if (hardwarePressureCapability.pressureAxisExposed) "AXIS_PRESSURE Hardware" else "Duration / Long Press",
+                            color = if (hardwarePressureCapability.pressureAxisExposed) MaterialTheme.colorScheme.primary else Color(0xFFFFB300)
+                        )
+                    }
+                    Text(
+                        text = hardwarePressureCapability.pressureRangeSummary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = hardwarePressureCapability.recommendedAlternative,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+            }
+        }
+
         // Mode Selection
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Click Mode", style = MaterialTheme.typography.titleMedium)
+                Text("Gesture Mode", style = MaterialTheme.typography.titleMedium)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -250,24 +293,46 @@ fun AutoClickerScreen(
                 shape = MaterialTheme.shapes.medium
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Delays & Repeat Limits", style = MaterialTheme.typography.titleMedium)
+                    Text("Touch Durations & Repeat Limits", style = MaterialTheme.typography.titleMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = config.clickDurationMs.toString(),
                             onValueChange = { s ->
-                                s.toLongOrNull()?.let { v -> onUpdateConfig { it.copy(clickDurationMs = v.coerceIn(10L, 2000L)) } }
+                                s.toLongOrNull()?.let { v -> onUpdateConfig { it.copy(clickDurationMs = v.coerceIn(10L, 4000L)) } }
                             },
-                            label = { Text("Click Hold (ms)") },
+                            label = { Text("Touch Dur (ms)") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.weight(1f),
                             singleLine = true
                         )
                         OutlinedTextField(
+                            value = config.longPressDurationMs.toString(),
+                            onValueChange = { s ->
+                                s.toLongOrNull()?.let { v -> onUpdateConfig { it.copy(longPressDurationMs = v.coerceIn(450L, 4500L)) } }
+                            },
+                            label = { Text("Long Press (ms)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
                             value = config.swipeDurationMs.toString(),
                             onValueChange = { s ->
                                 s.toLongOrNull()?.let { v -> onUpdateConfig { it.copy(swipeDurationMs = v.coerceIn(50L, 3000L)) } }
                             },
-                            label = { Text("Swipe Dur (ms)") },
+                            label = { Text("Swipe/Drag (ms)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                        OutlinedTextField(
+                            value = config.dragHoldMs.toString(),
+                            onValueChange = { s ->
+                                s.toLongOrNull()?.let { v -> onUpdateConfig { it.copy(dragHoldMs = v.coerceIn(100L, 2000L)) } }
+                            },
+                            label = { Text("Drag Hold (ms)") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.weight(1f),
                             singleLine = true
@@ -339,10 +404,10 @@ fun AutoClickerScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
-                            Text("Interactive Coordinate Pad", style = MaterialTheme.typography.titleMedium)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Gesture Preview & Coordinate Pad", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Tap to capture real screen coordinate for Target 1",
+                                "Tap or drag inside pad to capture screen coordinates & preview path",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -350,20 +415,29 @@ fun AutoClickerScreen(
                         OutlinedButton(
                             onClick = {
                                 val first = config.points.firstOrNull()
-                                if (first != null) onOneShotTap(first.x, first.y)
+                                if (first != null) {
+                                    val effectiveKind = when (config.mode) {
+                                        ClickMode.AUTO_SWIPE -> ClickActionKind.SWIPE
+                                        ClickMode.DRAG_DROP -> ClickActionKind.DRAG_AND_DROP
+                                        ClickMode.MULTI_TOUCH -> ClickActionKind.MULTI_TOUCH_PINCH
+                                        else -> first.kind
+                                    }
+                                    onOneShotGesture(first.copy(kind = effectiveKind))
+                                }
                             }
                         ) {
                             Icon(Icons.Filled.TouchApp, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text(if (testMode) "Dry Tap" else "Test Tap")
+                            Text(if (testMode) "Dry Run" else "Test Gesture")
                         }
                     }
 
                     val primaryColor = MaterialTheme.colorScheme.primary
+                    val secondaryColor = MaterialTheme.colorScheme.secondary
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(140.dp)
+                            .height(160.dp)
                             .background(
                                 MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                                 MaterialTheme.shapes.small
@@ -374,6 +448,7 @@ fun AutoClickerScreen(
                             .pointerInput(config.points.firstOrNull()?.id) {
                                 detectTapGestures { offset ->
                                     localPadTap = offset
+                                    localPadEnd = offset
                                     val screenX = padOrigin.x + offset.x
                                     val screenY = padOrigin.y + offset.y
                                     val firstId = config.points.firstOrNull()?.id ?: return@detectTapGestures
@@ -384,6 +459,7 @@ fun AutoClickerScreen(
                                 detectDragGestures(
                                     onDragStart = { start ->
                                         localPadTap = start
+                                        localPadEnd = start
                                         val firstId = config.points.firstOrNull()?.id ?: return@detectDragGestures
                                         onUpdatePoint(firstId) {
                                             it.copy(x = padOrigin.x + start.x, y = padOrigin.y + start.y)
@@ -391,6 +467,7 @@ fun AutoClickerScreen(
                                     },
                                     onDrag = { change, _ ->
                                         change.consume()
+                                        localPadEnd = change.position
                                         val firstId = config.points.firstOrNull()?.id ?: return@detectDragGestures
                                         onUpdatePoint(firstId) {
                                             it.copy(
@@ -403,12 +480,46 @@ fun AutoClickerScreen(
                             }
                     ) {
                         Canvas(modifier = Modifier.fillMaxSize()) {
-                            drawCircle(color = primaryColor.copy(alpha = 0.25f), radius = 26f, center = localPadTap)
-                            drawCircle(color = primaryColor, radius = 8f, center = localPadTap)
+                            val showVector = config.mode in setOf(ClickMode.AUTO_SWIPE, ClickMode.DRAG_DROP, ClickMode.MULTI_TOUCH) ||
+                                config.points.firstOrNull()?.kind in setOf(
+                                    ClickActionKind.SWIPE,
+                                    ClickActionKind.DRAG_AND_DROP,
+                                    ClickActionKind.MULTI_TOUCH_PINCH
+                                )
+                            drawCircle(color = primaryColor.copy(alpha = 0.22f), radius = 28f, center = localPadTap)
+                            drawCircle(color = primaryColor, radius = 9f, center = localPadTap)
+                            if (showVector) {
+                                drawLine(
+                                    color = primaryColor,
+                                    start = localPadTap,
+                                    end = localPadEnd,
+                                    strokeWidth = 6f,
+                                    cap = StrokeCap.Round
+                                )
+                                drawCircle(color = secondaryColor, radius = 9f, center = localPadEnd)
+                            }
+                            if (config.mode == ClickMode.MULTI_TOUCH ||
+                                config.points.firstOrNull()?.kind == ClickActionKind.MULTI_TOUCH_PINCH
+                            ) {
+                                val f2Start = Offset((size.width - localPadTap.x).coerceIn(20f, size.width - 20f), localPadTap.y)
+                                val f2End = Offset((size.width - localPadEnd.x).coerceIn(20f, size.width - 20f), localPadEnd.y)
+                                drawLine(
+                                    color = secondaryColor,
+                                    start = f2Start,
+                                    end = f2End,
+                                    strokeWidth = 6f,
+                                    cap = StrokeCap.Round
+                                )
+                                drawCircle(color = secondaryColor, radius = 8f, center = f2Start)
+                            }
                         }
                         val first = config.points.firstOrNull()
                         Text(
-                            text = if (first != null) "Target 1: (${first.x.toInt()}, ${first.y.toInt()})" else "Tap anywhere here",
+                            text = if (first != null) {
+                                "Start (${first.x.toInt()}, ${first.y.toInt()}) → End (${first.endX.toInt()}, ${first.endY.toInt()})"
+                            } else {
+                                "Tap or drag inside pad"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
@@ -469,6 +580,28 @@ fun AutoClickerScreen(
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
+                                    value = pt.pressDurationMs.toString(),
+                                    onValueChange = { s ->
+                                        s.toLongOrNull()?.let { v -> onUpdatePoint(pt.id) { it.copy(pressDurationMs = v.coerceIn(10L, 4500L)) } }
+                                    },
+                                    label = { Text("Touch Hold (ms)") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true
+                                )
+                                OutlinedTextField(
+                                    value = pt.delayAfterMs.toString(),
+                                    onValueChange = { s ->
+                                        s.toLongOrNull()?.let { v -> onUpdatePoint(pt.id) { it.copy(delayAfterMs = v.coerceIn(10L, 10_000L)) } }
+                                    },
+                                    label = { Text("Delay After (ms)") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
                                     value = pt.x.toInt().toString(),
                                     onValueChange = { s ->
                                         s.toFloatOrNull()?.let { v -> onUpdatePoint(pt.id) { it.copy(x = v) } }
@@ -488,18 +621,8 @@ fun AutoClickerScreen(
                                     modifier = Modifier.weight(1f),
                                     singleLine = true
                                 )
-                                OutlinedTextField(
-                                    value = pt.delayAfterMs.toString(),
-                                    onValueChange = { s ->
-                                        s.toLongOrNull()?.let { v -> onUpdatePoint(pt.id) { it.copy(delayAfterMs = v.coerceIn(10L, 10_000L)) } }
-                                    },
-                                    label = { Text("Delay ms") },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    modifier = Modifier.weight(1.1f),
-                                    singleLine = true
-                                )
                             }
-                            if (pt.kind == ClickActionKind.SWIPE) {
+                            if (pt.kind in setOf(ClickActionKind.SWIPE, ClickActionKind.DRAG_AND_DROP, ClickActionKind.MULTI_TOUCH_PINCH)) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedTextField(
                                         value = pt.endX.toInt().toString(),
@@ -517,6 +640,53 @@ fun AutoClickerScreen(
                                             s.toFloatOrNull()?.let { v -> onUpdatePoint(pt.id) { it.copy(endY = v) } }
                                         },
                                         label = { Text("End Y") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
+                                }
+                            }
+                            if (pt.kind == ClickActionKind.MULTI_TOUCH_PINCH) {
+                                Text("Second Finger Path", style = MaterialTheme.typography.labelLarge)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = pt.secondFingerStartX.toInt().toString(),
+                                        onValueChange = { s ->
+                                            s.toFloatOrNull()?.let { v -> onUpdatePoint(pt.id) { it.copy(secondFingerStartX = v) } }
+                                        },
+                                        label = { Text("F2 Start X") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
+                                    OutlinedTextField(
+                                        value = pt.secondFingerStartY.toInt().toString(),
+                                        onValueChange = { s ->
+                                            s.toFloatOrNull()?.let { v -> onUpdatePoint(pt.id) { it.copy(secondFingerStartY = v) } }
+                                        },
+                                        label = { Text("F2 Start Y") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = pt.secondFingerEndX.toInt().toString(),
+                                        onValueChange = { s ->
+                                            s.toFloatOrNull()?.let { v -> onUpdatePoint(pt.id) { it.copy(secondFingerEndX = v) } }
+                                        },
+                                        label = { Text("F2 End X") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
+                                    OutlinedTextField(
+                                        value = pt.secondFingerEndY.toInt().toString(),
+                                        onValueChange = { s ->
+                                            s.toFloatOrNull()?.let { v -> onUpdatePoint(pt.id) { it.copy(secondFingerEndY = v) } }
+                                        },
+                                        label = { Text("F2 End Y") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         modifier = Modifier.weight(1f),
                                         singleLine = true

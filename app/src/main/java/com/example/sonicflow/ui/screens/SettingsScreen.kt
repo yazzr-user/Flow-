@@ -18,17 +18,20 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.ClearAll
+import androidx.compose.material.icons.filled.HealthAndSafety
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -56,6 +59,7 @@ import com.example.sonicflow.permissions.PermissionSnapshot
 
 enum class SettingsTab(val title: String) {
     PERMISSIONS("Permissions"),
+    DIAGNOSTICS("Diagnostics"),
     LIVE_DEBUG("Live Debug"),
     PERFORMANCE("Performance"),
     CUSTOMIZE("Customize")
@@ -76,6 +80,8 @@ fun SettingsScreen(
     onRequestNotifications: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onRefreshPermissions: () -> Unit,
+    onScanCrossApp: () -> Unit,
+    onLaunchTargetApp: () -> Unit,
     onSetPerformanceMode: (PerformanceMode) -> Unit,
     onSetTestMode: (Boolean) -> Unit,
     onClearLogs: () -> Unit,
@@ -89,7 +95,7 @@ fun SettingsScreen(
     var activeTab by remember(initialTab) { mutableStateOf(initialTab) }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        TabRow(selectedTabIndex = activeTab.ordinal) {
+        ScrollableTabRow(selectedTabIndex = activeTab.ordinal, edgePadding = 8.dp) {
             SettingsTab.entries.forEach { tab ->
                 Tab(
                     selected = activeTab == tab,
@@ -109,6 +115,15 @@ fun SettingsScreen(
                 onRequestNotifications = onRequestNotifications,
                 onOpenBatterySettings = onOpenBatterySettings,
                 onRefreshPermissions = onRefreshPermissions
+            )
+            SettingsTab.DIAGNOSTICS -> CrossAppDiagnosticsTabContent(
+                preferences = preferences,
+                permissions = permissions,
+                telemetry = telemetry,
+                onScanCrossApp = onScanCrossApp,
+                onLaunchTargetApp = onLaunchTargetApp,
+                onOpenAccessibility = onOpenAccessibility,
+                onRequestMediaProjection = onRequestMediaProjection
             )
             SettingsTab.LIVE_DEBUG -> LiveDebugTabContent(
                 telemetry = telemetry,
@@ -133,6 +148,173 @@ fun SettingsScreen(
                 onUpdateFloatingConfig = onUpdateFloatingConfig,
                 onOpenOverlay = onOpenOverlay
             )
+        }
+    }
+}
+
+@Composable
+private fun CrossAppDiagnosticsTabContent(
+    preferences: AppPreferences,
+    permissions: PermissionSnapshot,
+    telemetry: DebugTelemetryState,
+    onScanCrossApp: () -> Unit,
+    onLaunchTargetApp: () -> Unit,
+    onOpenAccessibility: () -> Unit,
+    onRequestMediaProjection: () -> Unit
+) {
+    val diag = telemetry.crossAppDiagnostics
+    val hasBlocker = !diag.blockingReason.isNullOrBlank() || !permissions.accessibilityEnabled
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = if (hasBlocker) MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
+                else Color(0xFF00E676).copy(alpha = 0.12f),
+                border = BorderStroke(
+                    1.dp,
+                    if (hasBlocker) MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
+                    else Color(0xFF00E676).copy(alpha = 0.5f)
+                ),
+                shape = MaterialTheme.shapes.medium
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Filled.HealthAndSafety,
+                                contentDescription = null,
+                                tint = if (hasBlocker) MaterialTheme.colorScheme.error else Color(0xFF00E676)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Cross-App Diagnostic Report", style = MaterialTheme.typography.titleMedium)
+                        }
+                        StatusBadge(
+                            text = if (diag.externalWindowFound) "External OK" else if (permissions.accessibilityEnabled) "Self / Idle" else "Blocked",
+                            color = if (diag.externalWindowFound) Color(0xFF00E676) else Color(0xFFFFB300)
+                        )
+                    }
+                    Text(diag.diagnosticSummary, style = MaterialTheme.typography.bodyMedium)
+                    if (!diag.blockingReason.isNullOrBlank()) {
+                        Text(
+                            text = "Why external UI may be blocked: ${diag.blockingReason}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onScanCrossApp,
+                            modifier = Modifier.weight(1f).testTag("scan_cross_app_button")
+                        ) {
+                            Icon(Icons.Filled.Refresh, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Scan Screen Now")
+                        }
+                        OutlinedButton(
+                            onClick = onLaunchTargetApp,
+                            enabled = preferences.selectedTargetPackage.isNotBlank(),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Open Target App")
+                        }
+                    }
+                    if (!permissions.accessibilityEnabled || !permissions.mediaProjectionActive) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (!permissions.accessibilityEnabled) {
+                                OutlinedButton(onClick = onOpenAccessibility, modifier = Modifier.weight(1f)) {
+                                    Text("Enable Accessibility")
+                                }
+                            }
+                            if (!permissions.mediaProjectionActive) {
+                                OutlinedButton(onClick = onRequestMediaProjection, modifier = Modifier.weight(1f)) {
+                                    Text("Authorize OCR")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                shape = MaterialTheme.shapes.medium
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Window & Capability Signals", style = MaterialTheme.typography.titleMedium)
+                    DebugRow("Accessibility Service", if (diag.accessibilityConnected) "Connected" else "Disabled", isError = !diag.accessibilityConnected)
+                    DebugRow("Selected Target App", preferences.selectedTargetPackage.ifBlank { "Any External App" })
+                    DebugRow("Active Window Package", diag.activeWindowPackage.ifBlank { "Unknown" })
+                    DebugRow("External Window Found", if (diag.externalWindowFound) "Yes" else "No (Sonic or System UI)")
+                    DebugRow("Exposed Accessibility Nodes", "${diag.exposedNodeCount} (${diag.clickableNodeCount} clickable)")
+                    DebugRow("OCR Fallback Nodes", "${diag.ocrNodeCount} lines")
+                    DebugRow("Hardware Pressure Axis", if (diag.hardwarePressureSupported) "Exposed (read-only)" else "Not exposed")
+                }
+            }
+        }
+
+        item {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                shape = MaterialTheme.shapes.medium
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Last 4-Tier Action Dispatch", style = MaterialTheme.typography.titleMedium)
+                    DebugRow("Target App", telemetry.lastActionTargetApp)
+                    DebugRow("Target Element", telemetry.lastActionTargetElement)
+                    DebugRow("Selected Tier", telemetry.lastActionMethod)
+                    DebugRow(
+                        "Outcome",
+                        when (telemetry.lastActionSuccess) {
+                            true -> "Success (${telemetry.lastActionLatencyMs}ms)"
+                            false -> "Failed (${telemetry.lastActionLatencyMs}ms)"
+                            null -> "No cross-app action dispatched yet"
+                        },
+                        isError = telemetry.lastActionSuccess == false
+                    )
+                }
+            }
+        }
+
+        item {
+            Text("Inspected UI Nodes (${telemetry.detectedUiElements.size})", style = MaterialTheme.typography.titleMedium)
+        }
+        items(telemetry.detectedUiElements.take(15)) { el ->
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                shape = MaterialTheme.shapes.small
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = el.text.ifBlank { el.contentDescription.ifBlank { "(No label)" } },
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "id='${el.viewId.ifBlank { "none" }}' • ${if (el.isClickable) "Clickable" else "Non-clickable"} • (${el.bounds.left.toInt()},${el.bounds.top.toInt()})→(${el.bounds.right.toInt()},${el.bounds.bottom.toInt()})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
     }
 }

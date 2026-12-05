@@ -6,10 +6,12 @@ import com.example.sonicflow.engine.accessibility.ActionExecutionResult
 import com.example.sonicflow.engine.accessibility.ScreenSnapshot
 import com.example.sonicflow.engine.accessibility.SonicAccessibilityService
 import com.example.sonicflow.engine.click.AndroidMonotonicClock
+import com.example.sonicflow.engine.click.CrossAppActionDispatcher
 import com.example.sonicflow.engine.click.MonotonicClock
 import com.example.sonicflow.engine.condition.ConditionEvalResult
 import com.example.sonicflow.engine.condition.ConditionEvaluationEngine
 import com.example.sonicflow.engine.condition.ConditionScopeContext
+import com.example.sonicflow.engine.condition.RuntimeEnvironmentValues
 import com.example.sonicflow.engine.debug.AutomationRunStatus
 import com.example.sonicflow.engine.debug.DebugTelemetryStore
 import com.example.sonicflow.engine.monitor.ScreenSnapshotSource
@@ -25,7 +27,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -33,8 +34,10 @@ class FlowEngine(
     private val accessibilityGateway: AccessibilityGateway,
     private val screenMonitoringEngine: ScreenSnapshotSource,
     private val conditionEngine: ConditionEvaluationEngine,
+    private val actionDispatcher: CrossAppActionDispatcher,
     private val workflowRepository: WorkflowRepository,
     private val telemetryStore: DebugTelemetryStore,
+    private val batteryPercentProvider: () -> Int? = { null },
     private val onShowNotification: (String, String) -> Unit = { _, _ -> },
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val clock: MonotonicClock = AndroidMonotonicClock()
@@ -76,7 +79,7 @@ class FlowEngine(
         telemetryStore.log(
             if (testMode) "TEST" else "INFO",
             "FlowEngine",
-            "Started '${workflow.name}' (blocks=${workflow.blocks.size}, testMode=$testMode)"
+            "Started '${workflow.name}' (targetPkg='${effectiveTargetPkg.ifBlank { "any-external" }}', testMode=$testMode)"
         )
 
         executionJob = scope.launch {
@@ -85,9 +88,6 @@ class FlowEngine(
         }
     }
 
-    /**
-     * Deterministic graph execution exposed as suspend for direct unit testing as well as service execution.
-     */
     suspend fun runGraph(
         workflow: WorkflowDefinition,
         effectiveTargetPkg: String,
@@ -111,6 +111,7 @@ class FlowEngine(
         var currentSnapshot = ScreenSnapshot()
         var lastScreenChangeSnapshotTime = SonicAccessibilityService.lastScreenChangeAtMs
         var stepCount = 0
+        var executionCounter = 0
         val loopStack = ArrayDeque<String>()
 
         while (currentBlock != null && !emergencyStopped.get() && stepCount < maxStepsGuard) {
@@ -143,36 +144,51 @@ class FlowEngine(
 
                 BlockType.APP_OPENED -> {
                     val requiredPkg = block.config.packageName.ifBlank { effectiveTargetPkg }
-                    if (requiredPkg.isBlank() || testMode) {
-                        stepMsg = if (testMode) "[TEST] App check passed" else "No app restriction set; active screen allowed"
+                    if (testMode) {
+                        stepMsg = "[TEST] Target app check (${requiredPkg.ifBlank { "Any External App" }})"
                         nextBlockId = nextConnectionTarget(workflow.connections, block.id, BranchType.NEXT)
                     } else {
                         currentSnapshot = snapshotProvider?.invoke()
-                            ?: screenMonitoringEngine.captureHybridSnapshot(forceOcrRefresh = false)
+                            ?: screenMonitoringEngine.captureHybridSnapshot(
+                                forceOcrRefresh = false,
+                                targetPackageHint = requiredPkg
+                            )
                         val activePkg = currentSnapshot.activePackageName
-                        if (activePkg == requiredPkg) {
-                            stepMsg = "Target app active: $requiredPkg"
+                        val targetReached = if (requiredPkg.isBlank()) {
+                            // Any external app or when external window is detected
+                            currentSnapshot.externalWindowFound || activePkg.isNotBlank()
+                        } else {
+                            activePkg == requiredPkg
+                        }
+                        if (targetReached) {
+                            stepMsg = "Target app active: ${activePkg.ifBlank { "external window" }}"
                             nextBlockId = nextConnectionTarget(workflow.connections, block.id, BranchType.NEXT)
                         } else {
-                            // Poll briefly instead of falsely succeeding
-                            stepMsg = "Waiting for target app '$requiredPkg' (active='$activePkg')"
+                            stepMsg = "Waiting for user to switch to '${requiredPkg.ifBlank { "target app" }}' (active='$activePkg')"
                             delay(250L)
                             nextBlockId = block.id
                         }
                     }
                 }
 
-                BlockType.READ_SCREEN_TEXT, BlockType.TAKE_SCREENSHOT -> {
+                BlockType.READ_SCREEN_TEXT, BlockType.TAKE_SCREENSHOT, BlockType.RUN_OCR -> {
                     conditionScope = ConditionScopeContext()
+                    val forceOcr = block.type == BlockType.RUN_OCR || block.type == BlockType.TAKE_SCREENSHOT
                     currentSnapshot = snapshotProvider?.invoke()
-                        ?: screenMonitoringEngine.captureHybridSnapshot(forceOcrRefresh = true)
-                    stepMsg = "Captured ${currentSnapshot.uiNodes.size} UI nodes & ${currentSnapshot.ocrItems.size} OCR lines"
+                        ?: screenMonitoringEngine.captureHybridSnapshot(
+                            forceOcrRefresh = forceOcr || true,
+                            targetPackageHint = effectiveTargetPkg
+                        )
+                    stepMsg = "Read ${currentSnapshot.uiNodes.size} UI nodes & ${currentSnapshot.ocrItems.size} OCR lines (${currentSnapshot.activePackageName.ifBlank { "screen" }})"
                     nextBlockId = nextConnectionTarget(workflow.connections, block.id, BranchType.NEXT)
                 }
 
                 BlockType.TEXT_APPEARED -> {
                     currentSnapshot = snapshotProvider?.invoke()
-                        ?: screenMonitoringEngine.captureHybridSnapshot(forceOcrRefresh = true)
+                        ?: screenMonitoringEngine.captureHybridSnapshot(
+                            forceOcrRefresh = true,
+                            targetPackageHint = effectiveTargetPkg
+                        )
                     val found = currentSnapshot.allTextCombined()
                         .contains(block.config.textQuery, ignoreCase = !block.config.caseSensitive)
                     if (found || testMode) {
@@ -184,24 +200,35 @@ class FlowEngine(
                     }
                 }
 
-                BlockType.SCREEN_CHANGED -> {
+                BlockType.SCREEN_CHANGED, BlockType.VERIFY_RESULT -> {
                     if (testMode) {
-                        stepMsg = "[TEST] Verified next screen state"
+                        stepMsg = "[TEST] Verified next screen / result state"
                         nextBlockId = nextConnectionTarget(workflow.connections, block.id, BranchType.NEXT)
                     } else {
                         val beforeText = currentSnapshot.allTextCombined()
                         currentSnapshot = snapshotProvider?.invoke()
-                            ?: screenMonitoringEngine.captureHybridSnapshot(forceOcrRefresh = true)
+                            ?: screenMonitoringEngine.captureHybridSnapshot(
+                                forceOcrRefresh = true,
+                                targetPackageHint = effectiveTargetPkg
+                            )
                         val afterText = currentSnapshot.allTextCombined()
                         val changed = SonicAccessibilityService.lastScreenChangeAtMs > lastScreenChangeSnapshotTime ||
-                            (beforeText != afterText) ||
-                            (block.config.textQuery.isNotBlank() && afterText.contains(block.config.textQuery, ignoreCase = true))
+                            (beforeText != afterText)
+                        val expectedQueryOk = block.config.textQuery.isBlank() ||
+                            afterText.contains(block.config.textQuery, ignoreCase = !block.config.caseSensitive)
                         lastScreenChangeSnapshotTime = SonicAccessibilityService.lastScreenChangeAtMs
-                        if (changed) {
-                            stepMsg = "Next screen verified"
+
+                        val verified = if (block.type == BlockType.VERIFY_RESULT && block.config.textQuery.isNotBlank()) {
+                            expectedQueryOk
+                        } else {
+                            changed || (block.config.textQuery.isNotBlank() && expectedQueryOk)
+                        }
+
+                        if (verified) {
+                            stepMsg = "Result verified on '${currentSnapshot.activePackageName}'"
                             nextBlockId = nextConnectionTarget(workflow.connections, block.id, BranchType.NEXT)
                         } else {
-                            stepMsg = "Screen did not change as expected"
+                            stepMsg = "Verification failed: expected state not confirmed"
                             val noBranch = nextConnectionTarget(workflow.connections, block.id, BranchType.NO)
                             if (noBranch != null) {
                                 nextBlockId = noBranch
@@ -229,14 +256,21 @@ class FlowEngine(
                 BlockType.IF, BlockType.ELSE_IF, BlockType.ELSE,
                 BlockType.AND, BlockType.OR, BlockType.NOT,
                 BlockType.TEXT_CONTAINS, BlockType.TEXT_EQUALS, BlockType.TEXT_NOT_CONTAINS,
+                BlockType.NUMERIC_COMPARISON,
                 BlockType.NUMBER_GREATER_THAN, BlockType.NUMBER_LESS_THAN,
                 BlockType.NUMBER_EQUALS, BlockType.NUMBER_BETWEEN,
                 BlockType.REGEX_MATCH, BlockType.BUTTON_EXISTS,
                 BlockType.IMAGE_EXISTS, BlockType.SCREEN_REGION_MATCHES -> {
+                    val env = RuntimeEnvironmentValues(
+                        counterValue = executionCounter,
+                        batteryPercent = batteryPercentProvider(),
+                        currentTimeMillis = System.currentTimeMillis()
+                    )
                     val eval: ConditionEvalResult = conditionEngine.evaluateBlock(
                         block = block,
                         snapshot = currentSnapshot,
-                        scope = conditionScope
+                        scope = conditionScope,
+                        env = env
                     )
                     conditionScope = eval.updatedScope
                     stepMsg = eval.summary
@@ -259,18 +293,12 @@ class FlowEngine(
 
                 BlockType.CLICK_COORDINATE, BlockType.CLICK_TEXT, BlockType.CLICK_UI_BUTTON,
                 BlockType.LONG_PRESS, BlockType.DOUBLE_CLICK, BlockType.SWIPE,
-                BlockType.SCROLL, BlockType.TYPE_TEXT, BlockType.PRESS_BACK -> {
-                    val actionResult = executeActionWithRetry(block, conditionScope, testMode)
+                BlockType.DRAG_AND_DROP, BlockType.SCROLL, BlockType.TYPE_TEXT, BlockType.PRESS_BACK -> {
+                    val actionResult = executeActionWithRetry(block, conditionScope, effectiveTargetPkg, testMode)
                     when (actionResult) {
                         is ActionExecutionResult.Success -> {
-                            stepMsg = actionResult.detail
-                            telemetryStore.update {
-                                it.copy(
-                                    lastSuccessfulAction = actionResult.detail,
-                                    executionResult = actionResult.detail,
-                                    errorMessage = null
-                                )
-                            }
+                            executionCounter++
+                            stepMsg = "[${actionResult.method.displayName}] ${actionResult.detail}"
                             nextBlockId = nextConnectionTarget(workflow.connections, block.id, BranchType.NEXT)
                         }
                         is ActionExecutionResult.Failure -> {
@@ -309,6 +337,7 @@ class FlowEngine(
                     val shouldLoop = block.config.unlimited || count < block.config.repeatCount.coerceAtLeast(1)
                     if (shouldLoop) {
                         loopCounters[block.id] = count + 1
+                        executionCounter = count + 1
                         if (loopStack.lastOrNull() != block.id) loopStack.addLast(block.id)
                         stepMsg = "Loop iteration ${count + 1}"
                         nextBlockId = nextConnectionTarget(workflow.connections, block.id, BranchType.LOOP_BODY)
@@ -328,6 +357,7 @@ class FlowEngine(
                         val item = items[idx]
                         conditionScope = ConditionScopeContext(item.containerId, item.bounds)
                         loopCounters[block.id] = idx + 1
+                        executionCounter = idx + 1
                         if (loopStack.lastOrNull() != block.id) loopStack.addLast(block.id)
                         stepMsg = "For-Each item ${idx + 1}/${items.size}: ${item.effectiveText.take(24)}"
                         nextBlockId = nextConnectionTarget(workflow.connections, block.id, BranchType.LOOP_BODY)
@@ -340,10 +370,12 @@ class FlowEngine(
                 }
 
                 BlockType.WHILE -> {
+                    val env = RuntimeEnvironmentValues(executionCounter, batteryPercentProvider(), System.currentTimeMillis())
                     val eval = conditionEngine.evaluateBlock(
                         block.copy(type = BlockType.IF),
                         currentSnapshot,
-                        conditionScope
+                        conditionScope,
+                        env
                     )
                     if (eval.matched) {
                         if (loopStack.lastOrNull() != block.id) loopStack.addLast(block.id)
@@ -363,11 +395,16 @@ class FlowEngine(
                     var matched = false
                     while (!matched && clock.elapsedNanos() < deadlineNs && !emergencyStopped.get()) {
                         currentSnapshot = snapshotProvider?.invoke()
-                            ?: screenMonitoringEngine.captureHybridSnapshot(forceOcrRefresh = true)
+                            ?: screenMonitoringEngine.captureHybridSnapshot(
+                                forceOcrRefresh = true,
+                                targetPackageHint = effectiveTargetPkg
+                            )
+                        val env = RuntimeEnvironmentValues(executionCounter, batteryPercentProvider(), System.currentTimeMillis())
                         val eval = conditionEngine.evaluateBlock(
                             block.copy(type = BlockType.IF),
                             currentSnapshot,
-                            conditionScope
+                            conditionScope,
+                            env
                         )
                         if (eval.matched) {
                             conditionScope = eval.updatedScope
@@ -442,7 +479,6 @@ class FlowEngine(
                 durationMs = durationMs
             )
 
-            // If we completed a step inside an active LOOP and reached a dead end, automatically return to enclosing LOOP
             currentBlock = if (nextBlockId != null) {
                 blocksById[nextBlockId]
             } else if (block.type != BlockType.END && block.type != BlockType.STOP_WORKFLOW && loopStack.isNotEmpty()) {
@@ -469,6 +505,7 @@ class FlowEngine(
     private suspend fun executeActionWithRetry(
         block: FlowBlock,
         scope: ConditionScopeContext,
+        targetPkgHint: String,
         testMode: Boolean
     ): ActionExecutionResult {
         val maxRetries = block.config.retryCount.coerceIn(0, 5)
@@ -476,7 +513,7 @@ class FlowEngine(
         var lastFailure: ActionExecutionResult.Failure? = null
 
         while (attempt <= maxRetries && !emergencyStopped.get()) {
-            val result = executeActionOnce(block, scope, testMode)
+            val result = executeActionOnce(block, scope, targetPkgHint, testMode)
             if (result is ActionExecutionResult.Success) {
                 if (block.type in setOf(
                         BlockType.CLICK_COORDINATE,
@@ -492,7 +529,7 @@ class FlowEngine(
                             lastClickCoordinate = if (block.type == BlockType.CLICK_COORDINATE) {
                                 "(${block.config.coordinateX.toInt()}, ${block.config.coordinateY.toInt()})"
                             } else {
-                                block.config.textQuery
+                                block.config.textQuery.ifBlank { block.config.resourceIdQuery }
                             }
                         )
                     }
@@ -512,52 +549,46 @@ class FlowEngine(
     private suspend fun executeActionOnce(
         block: FlowBlock,
         scope: ConditionScopeContext,
+        targetPkgHint: String,
         testMode: Boolean
     ): ActionExecutionResult {
         val cfg = block.config
         if (testMode) {
-            return ActionExecutionResult.Success("[TEST MODE] Intended: ${block.type.displayName} (${cfg.textQuery.ifBlank { "${cfg.coordinateX.toInt()},${cfg.coordinateY.toInt()}" }})")
+            return ActionExecutionResult.Success(
+                detail = "[TEST MODE] Intended: ${block.type.displayName} (${cfg.textQuery.ifBlank { "${cfg.coordinateX.toInt()},${cfg.coordinateY.toInt()}" }})",
+                targetApp = targetPkgHint.ifBlank { "Active App" },
+                targetElement = cfg.textQuery.ifBlank { block.label },
+                latencyMs = 1L
+            )
         }
         if (!accessibilityGateway.isConnected()) {
             return ActionExecutionResult.Failure("Accessibility service is not connected", recoverable = false)
         }
 
         return when (block.type) {
-            BlockType.CLICK_COORDINATE -> accessibilityGateway.clickCoordinate(cfg.coordinateX, cfg.coordinateY, cfg.durationMs)
+            BlockType.CLICK_TEXT, BlockType.CLICK_UI_BUTTON -> actionDispatcher.dispatchTargetClick(
+                cfg = cfg,
+                scope = scope,
+                targetPackageHint = targetPkgHint,
+                preferButton = block.type == BlockType.CLICK_UI_BUTTON,
+                allowManualCoordinateFallback = cfg.coordinateX > 0f && cfg.coordinateY > 0f && cfg.textQuery.isBlank(),
+                testMode = testMode
+            )
+            BlockType.CLICK_COORDINATE -> actionDispatcher.dispatchTargetClick(
+                cfg = cfg.copy(textQuery = "", resourceIdQuery = ""),
+                scope = scope,
+                targetPackageHint = targetPkgHint,
+                preferButton = false,
+                allowManualCoordinateFallback = true,
+                testMode = testMode
+            )
             BlockType.DOUBLE_CLICK -> accessibilityGateway.doubleClickCoordinate(cfg.coordinateX, cfg.coordinateY)
             BlockType.LONG_PRESS -> accessibilityGateway.longPressCoordinate(cfg.coordinateX, cfg.coordinateY, cfg.durationMs.coerceAtLeast(500L))
             BlockType.SWIPE -> accessibilityGateway.swipe(cfg.coordinateX, cfg.coordinateY, cfg.endX, cfg.endY, cfg.durationMs.coerceAtLeast(120L))
+            BlockType.DRAG_AND_DROP -> accessibilityGateway.dragAndDrop(cfg.coordinateX, cfg.coordinateY, cfg.endX, cfg.endY, 260L, cfg.durationMs.coerceAtLeast(300L))
             BlockType.SCROLL -> accessibilityGateway.scrollContainer(cfg.scrollForward)
             BlockType.TYPE_TEXT -> accessibilityGateway.typeText(cfg.textQuery)
             BlockType.PRESS_BACK -> accessibilityGateway.pressBack()
-            BlockType.CLICK_TEXT, BlockType.CLICK_UI_BUTTON -> {
-                // First try Accessibility node in the scoped container/bounds, then fall back to OCR bounds tap!
-                val accResult = accessibilityGateway.clickUiTextOrButton(
-                    query = cfg.textQuery,
-                    caseSensitive = cfg.caseSensitive,
-                    preferButton = block.type == BlockType.CLICK_UI_BUTTON,
-                    preferredContainerId = scope.anchoredContainerId,
-                    preferredBounds = scope.anchoredBounds,
-                    proximityPx = cfg.containerProximityPx,
-                    fallbackClickDurationMs = cfg.durationMs
-                )
-                if (accResult is ActionExecutionResult.Success) {
-                    accResult
-                } else {
-                    val snapshot = screenMonitoringEngine.captureHybridSnapshot(forceOcrRefresh = true)
-                    val ocrHit = snapshot.ocrItems.firstOrNull { item ->
-                        val textMatch = item.text.contains(cfg.textQuery, ignoreCase = !cfg.caseSensitive)
-                        val scopeMatch = !cfg.requireSameContainer || scope.anchoredBounds == null ||
-                            item.bounds.overlapsOrNear(scope.anchoredBounds, cfg.containerProximityPx)
-                        textMatch && scopeMatch
-                    }
-                    if (ocrHit != null) {
-                        accessibilityGateway.clickCoordinate(ocrHit.bounds.centerX, ocrHit.bounds.centerY, cfg.durationMs)
-                    } else {
-                        accResult
-                    }
-                }
-            }
             else -> ActionExecutionResult.Success("No-op")
         }
     }
